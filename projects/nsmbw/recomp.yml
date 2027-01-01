@@ -20,11 +20,13 @@ memory:
 
 inputs:
   dol:
+    # (game-clean: unpacked from the user's real SMNE01 disc on 2026-12-31. ..\game holds Newer's disc's main.dol,
+    # which has Newer's loader in it: a plain build from that stops in the boot scene.)
     # main.dol with p1_character.py's patches, written by prelink_rels.py (unpack_game.py checks the
     # clean one).
-    path: ../game/main_patched.dol
+    path: ../game-clean/main_patched.dol
   rel:
-    path: ../game/nsmbw_linked.rel
+    path: ../game-clean/nsmbw_linked.rel
     load_address: 0x807684C0
 
 translation:

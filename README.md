@@ -1,5 +1,35 @@
 # NSMB Wii Multiplayer Recompilation
 
+> [!NOTE]
+> **This is a fork that adds online multiplayer**, by [iluvfrootloops](https://github.com/iluvfrootloops).
+> The port itself is [WitherBlitz's](https://github.com/WitherBlitz/NSMB-Wii-Recompilation); everything
+> below this box is the original project's README.
+
+## Online multiplayer (this fork)
+
+Up to 8 players in a room over the internet or a local network, in New Super Mario Bros. Wii and in
+Newer Super Mario Bros. Wii. Windows PC build only.
+
+- **Everyone plays their own game** with their own camera; nobody waits for anyone. Other players
+  appear where they really are, with their name over their head.
+- **Shared between players:** enemies, bosses, blocks and items, moving platforms, star coins, red
+  coins, Yoshis, doors and pipes, level clears.
+- **Each player's own:** menus, screen, volume, and the Dry Bones coaster.
+- **One small server** (`nsmbw-server`) that any of the players, or another PC, runs. Players connect
+  from the file select screen: the "Play: Couch" button at the top right.
+- **In the game:** F5 / F6 choose the course, F7 ready, F8 join a course the room is already playing.
+
+How to play it: [online/dist-files/ONLINE-README.txt](online/dist-files/ONLINE-README.txt).
+How it works, building and testing: [online/README.md](online/README.md). The code is in
+[runtime/src/online](runtime/src/online) and [online/server](online/server).
+
+**State:** played mostly by two players; larger rooms and high ping are less tested. The online code
+was written with Claude.
+
+As with the original project, **no game files are included**: you need your own copy of the game.
+
+---
+
 <p align="center">
   <a href="https://github.com/WitherBlitz/NSMB-Wii-Multiplayer-Recompilation/releases/latest"><img alt="Android 9+, arm64" src="https://img.shields.io/badge/Android-9%2B%20%C2%B7%20arm64-3DDC84?logo=android&amp;logoColor=white"></a>
   <a href="https://github.com/WitherBlitz/NSMB-Wii-Multiplayer-Recompilation/releases/latest"><img alt="Windows 10 / 11, x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20%C2%B7%20x64-0078D4"></a>

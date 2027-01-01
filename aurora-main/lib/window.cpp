@@ -77,6 +77,15 @@ bool test_no_activate() {
   static const bool value = SDL_getenv("AURORA_TEST_NOACTIVATE") != nullptr;
   return value;
 }
+// AURORA_TEST_NOACTIVATE=2: also off every screen and not in the taskbar (drawn all the same, for pictures of it); where it
+// is then is told to nobody, so that it is never kept as the player's window position.
+bool test_off_screen() {
+  static const bool value = [] {
+    const char* set = SDL_getenv("AURORA_TEST_NOACTIVATE");
+    return set != nullptr && set[0] == '2';
+  }();
+  return value;
+}
 #if defined(_WIN32)
 WNDPROC g_prevWindowProc = nullptr;
 // Native window handle captured once when the hook is installed. The presenter checks the native
@@ -287,6 +296,9 @@ void process_event(SDL_Event& event) {
     }
     break;
   case SDL_EVENT_WINDOW_MOVED: {
+    if (test_off_screen()) {
+      break;
+    }
     g_events.push_back(AuroraEvent{
         .type = AURORA_WINDOW_MOVED,
         .windowPos = {.x = event.window.data1, .y = event.window.data2},
@@ -438,6 +450,9 @@ bool create_window(AuroraBackend backend) {
     flags |= SDL_WINDOW_NOT_FOCUSABLE;
     SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
   }
+  if (test_off_screen()) {
+    flags = (flags | SDL_WINDOW_UTILITY) & ~SDL_WINDOW_FULLSCREEN;
+  }
 #endif
   switch (backend) {
 #ifdef AURORA_ENABLE_GX
@@ -475,8 +490,8 @@ bool create_window(AuroraBackend backend) {
     height = 480;
   }
 
-  const Sint32 posX = g_config.hasWindowPosition ? g_config.windowPosX : SDL_WINDOWPOS_CENTERED;
-  const Sint32 posY = g_config.hasWindowPosition ? g_config.windowPosY : SDL_WINDOWPOS_CENTERED;
+  const Sint32 posX = test_off_screen() ? -16000 : g_config.hasWindowPosition ? g_config.windowPosX : SDL_WINDOWPOS_CENTERED;
+  const Sint32 posY = test_off_screen() ? -16000 : g_config.hasWindowPosition ? g_config.windowPosY : SDL_WINDOWPOS_CENTERED;
 
   const auto props = SDL_CreateProperties();
   TRY(SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, g_config.appName), "Failed to set {}: {}",
@@ -835,11 +850,17 @@ void set_window_size(uint32_t width, uint32_t height) {
 }
 
 void set_window_position(uint32_t x, uint32_t y) {
+  if (test_off_screen()) {
+    return;
+  }
   TRY_WARN(SDL_SetWindowPosition(g_window, x, y), "Failed to set window position: {}", SDL_GetError());
   g_windowSyncPending.store(true, std::memory_order_release);
 }
 
 void center_window() {
+  if (test_off_screen()) {
+    return;
+  }
   TRY_WARN(SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED),
            "Failed to center window: {}", SDL_GetError());
   g_windowSyncPending.store(true, std::memory_order_release);

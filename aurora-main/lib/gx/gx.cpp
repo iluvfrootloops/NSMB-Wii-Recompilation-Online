@@ -238,6 +238,7 @@ struct StaticTextureSourceEntry {
   u64 validationRevision = 0;
   u64 sourceGeneration = kGuestWriteUntracked;
   std::vector<SourceChunk> chunks;  // sources of kChunkedSourceBytes and up
+  bool patchChecked = false;        // found in RAM when the first patch came (find_patch_targets)
 };
 
 struct StaticPaletteTextureSourceEntry {
@@ -674,8 +675,9 @@ gfx::TextureHandle get_tlut_texture(const GXTlutObj_& tlut) {
 // into part of a texture (NSMBW's animated tiles patch the tile atlas) is then applied on the GPU.
 std::vector<PatchTarget> find_patch_targets(const void* dest) {
   std::vector<PatchTarget> targets;
+  std::vector<StaticTextureKey> gone;
   const auto* d = static_cast<const uint8_t*>(dest);
-  for (const auto& [key, entry] : s_staticTextureSourceCache) {
+  for (auto& [key, entry] : s_staticTextureSourceCache) {
     if (!entry.handle || key.data == nullptr || key.mips > 1) {
       continue;
     }
@@ -684,6 +686,18 @@ std::vector<PatchTarget> find_patch_targets(const void* dest) {
                                         static_cast<GXTexFmt>(key.format), GX_FALSE, 0);
     if (d < base || d >= base + size) {
       continue;
+    }
+    // Only a texture that is still there: entries outlive the scene they were drawn in, until they are
+    // next looked up. A course's tile atlas is loaded over the world map's textures, and patching those
+    // too left coins and ? blocks on the map's paths once the map was back at the same address with the
+    // same bytes. Checked against RAM at the entry's first patch (the atlas's own bytes never change by
+    // it: patches are only on the GPU), so once for each atlas.
+    if (!entry.patchChecked) {
+      if (!source_matches_digest(key.data, static_texture_data_size(key), entry.digest, entry.sourceSize)) {
+        gone.push_back(key);
+        continue;
+      }
+      entry.patchChecked = true;
     }
     u32 blockW = 4, blockH = 4, blockBytes = 32;
     switch (static_cast<GXTexFmt>(key.format)) {
@@ -705,6 +719,12 @@ std::vector<PatchTarget> find_patch_targets(const void* dest) {
     const u32 block = static_cast<u32>(d - base) / blockBytes;
     forget_content_cached_handle(entry.handle);
     targets.push_back({entry.handle, (block % blocksPerRow) * blockW, (block / blocksPerRow) * blockH});
+  }
+  if (!gone.empty()) {
+    for (const auto& key : gone) {
+      s_staticTextureSourceCache.erase(key);
+    }
+    clear_static_source_front_cache();
   }
   return targets;
 }

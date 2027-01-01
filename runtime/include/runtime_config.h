@@ -61,6 +61,8 @@ struct RuntimeUserConfig {
     std::optional<bool> noTimeLimit;      // NSMBW: [game] no_time_limit, the course timer stands still
     std::optional<bool> infiniteLives;    // NSMBW: [game] infinite_lives, a miss costs no life
     std::optional<uint32_t> powerUp;      // NSMBW: [game] power_up, the Power-Up picked (GameplayOptions)
+    // Online play (the file select's Couch / Online button): [online] server, room, name.
+    std::optional<std::string> onlineServer, onlineRoom, onlineName;
     std::optional<bool> cheatButton;      // NSMBW: [game] cheat_button, Android's on-screen Cheat button
     // NSMBW: [game] file1_character..file3_character, P1's character on each save file (the file
     // select's picker): 0 Mario, 1 Luigi, 2 Blue Toad, 3 Yellow Toad.
@@ -680,6 +682,9 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.infiniteLives = FindConfigValue<bool>(document, "game", "infinite_lives");
     config.powerUp = FindConfigUint(document, "game", "power_up");
     config.cheatButton = FindConfigValue<bool>(document, "game", "cheat_button");
+    config.onlineServer = FindConfigValue<std::string>(document, "online", "server");
+    config.onlineRoom = FindConfigValue<std::string>(document, "online", "room");
+    config.onlineName = FindConfigValue<std::string>(document, "online", "name");
     for (size_t file = 0; file < config.fileCharacters.size(); ++file) {
         const std::string key = "file" + std::to_string(file + 1) + "_character";
         if (auto value = FindConfigUint(document, "game", key.c_str()); value && *value <= 3) {
@@ -1024,6 +1029,17 @@ inline bool CheatButton() {
 inline bool SetCheatButton(bool value) {
     Mutable().cheatButton = value;
     return WriteSetting("game", "cheat_button", value ? "true" : "false");
+}
+
+// Online play: what the last connection was made with.
+inline bool SetOnline(const std::string& server, const std::string& room, const std::string& name) {
+    Mutable().onlineServer = server;
+    Mutable().onlineRoom = room;
+    Mutable().onlineName = name;
+    const bool wroteServer = WriteSetting("online", "server", FormatString(server));
+    const bool wroteRoom = WriteSetting("online", "room", FormatString(room));
+    const bool wroteName = WriteSetting("online", "name", FormatString(name));
+    return wroteServer && wroteRoom && wroteName;
 }
 
 // P1's character on save file `file` (0-2): 0 Mario, 1 Luigi, 2 Blue Toad, 3 Yellow Toad.

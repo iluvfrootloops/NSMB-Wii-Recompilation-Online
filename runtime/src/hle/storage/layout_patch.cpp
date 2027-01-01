@@ -424,9 +424,16 @@ bool PatchMapLayout(std::vector<uint8_t>& file, std::map<std::string, std::strin
     std::vector<Section> sections;
     if (!ReadSections(file, Tag("RLYT"), header, sections)) return false;
     const int save = FindPane(sections, "P_SBBase_03"), above = FindPane(sections, "P_SBBase_02");
-    if (save < 0 || above < 0 || FindPane(sections, "P_SBBase_04") < 0 || FindPane(sections, "P_SBBase_06") >= 0 ||
-        FindPane(sections, "W_corseSelect_01") < 0 || FindPane(sections, "N_corseSelect_01") < 0 ||
-        FindPane(sections, "P_winbg_01") < 0) {
+    if (save < 0 || above < 0 || FindPane(sections, "P_SBBase_04") < 0 || FindPane(sections, "P_SBBase_06") >= 0) {
+        return false;
+    }
+    // Newer's skin of the menu: the buttons straight in N_corseSelect_00 over three background columns
+    // (BaseLeft, BaseMiddle, BaseRight) instead of the disc's window.
+    const bool newer = FindPane(sections, "W_corseSelect_01") < 0 && FindPane(sections, "BaseMiddle") >= 0 &&
+                       FindPane(sections, "BaseLeft") >= 0 && FindPane(sections, "BaseRight") >= 0 &&
+                       FindPane(sections, "N_corseSelect_00") >= 0;
+    if (!newer && (FindPane(sections, "W_corseSelect_01") < 0 || FindPane(sections, "N_corseSelect_01") < 0 ||
+                   FindPane(sections, "P_winbg_01") < 0)) {
         return false;
     }
     const float pitch = GetF(&sections[static_cast<size_t>(above)].bytes[0x28]) -
@@ -452,6 +459,19 @@ bool PatchMapLayout(std::vector<uint8_t>& file, std::map<std::string, std::strin
     }
     PutF(&copy.front().bytes[0x28], GetF(&copy.front().bytes[0x28]) - pitch);
     sections.insert(sections.begin() + static_cast<long>(end) + 1, copy.begin(), copy.end());
+    if (newer) {
+        // The five buttons centred where the four were (each up half a button, Title Screen down half: the
+        // copy went a button under Quick Save), the background columns a button taller round them. (Not
+        // N_corseSelect_00 moved: the menu's in-animation places that, over any move made here.)
+        for (const char* button : {"P_SBBase_01", "P_SBBase_02", "P_SBBase_03", "P_SBBase_06"}) {
+            MovePane(sections, button, pitch / 2);
+        }
+        MovePane(sections, "P_SBBase_04", -pitch / 2);
+        for (const char* base : {"BaseLeft", "BaseMiddle", "BaseRight"}) GrowPane(sections, base, pitch);
+        if (!CopyGroup(sections, "B03_Button", kMapGroupName, renames)) return false;
+        file = WriteSections(header, sections);
+        return true;
+    }
     // The buttons move up half a button, Title Screen down half, the separator and its band with it.
     MovePane(sections, "N_corseSelect_01", pitch / 2);
     MovePane(sections, "P_SBBase_04", -pitch);
@@ -735,11 +755,8 @@ fs::path Patch(const std::string& dvdPath, const fs::path& hostPath) {
     if (lower != "/layout/pausemenu/pausemenu.arc" && !map) {
         return {};
     }
-    // The world map's code is only known in the disc's own build (hle/nsmbw_menu_settings.cpp); Newer
-    // draws its own map, and its + menu.
-    if (map && RuntimeProduct::Active().gameId != "SMNE01") {
-        return {};
-    }
+    // The world map's + menu (hle/nsmbw_menu_settings.cpp): the disc's own, and Newer's, which opens the
+    // same menu (dCourseSelectMenu_c, the same layout and code) from its own world map.
     // NSMBW_NO_MENU_PATCH=1: the pause window as the disc has it (comparisons, tests). NSMBW_MENU_PATCH=1
     // patches it in deterministic mode too (a test seam for reproducible runs; LAN sessions never set it).
     const bool forced = std::getenv("NSMBW_MENU_PATCH") != nullptr;

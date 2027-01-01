@@ -364,6 +364,13 @@ file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS "src/*.cpp")
 set(NSMBW_GAME_ID "SMNE01" CACHE STRING "Disc ID (boot.bin) of the game this build was translated for")
 set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/product/base_product.cpp" PROPERTIES
     COMPILE_DEFINITIONS "NSMBW_GAME_ID=\"${NSMBW_GAME_ID}\"")
+# Hooks on Newer's own code (its world map) call the translated originals, which only its build has.
+if(NSMBW_GAME_ID STREQUAL "SMNE03")
+    set_source_files_properties(
+        "${CMAKE_CURRENT_LIST_DIR}/src/online/online_game.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/src/hle/gameplay_options.cpp"
+        PROPERTIES COMPILE_DEFINITIONS "NSMBW_NEWER_CODE=1")
+endif()
 if(MKW_PLATFORM_MACOS)
     list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/guest_flat_memory.cpp")
     if(MKW_PLATFORM_MACOS_ARM64)

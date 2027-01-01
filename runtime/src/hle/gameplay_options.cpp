@@ -24,6 +24,7 @@
 #include "hle_stubs.h"
 #include "memory.h"
 #include "netplay/game_menus.h"
+#include "online/online_game.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "runtime_product.h"
@@ -653,3 +654,125 @@ void CardPortraitHook(CpuContext* ctx) {
 } // namespace
 
 PPC_NATIVE_OVERRIDE_VOID(80B8E340, CardPortraitHook, (CpuContext* ctx), (ctx));
+
+// Newer's own world map (Koopatlas) makes its figure as Mario, in Mario's power-up, whoever P1 plays as.
+// Here it is P1's character, in that character's power-up:
+//  - its model (dPyMdlMng_c's constructor, called from the figure's loadModels) is made as that character;
+//  - loadModels then makes four texture animations from Mario's own parts by name ("MB_model"...,
+//    "PB_switch_swim"), which only Mario's file has: the others' are made from their own parts, so that
+//    they are there to be played and deleted;
+//  - those animations (Mario's textures under water) are put on Mario only: the others keep the
+//    power-up textures their model puts on itself.
+namespace {
+
+constexpr uint32_t kNewerMapFigure = 0x80E67B2Cu;       // daWMPlayer_c's instance
+constexpr uint32_t kFigureAnims = 840, kFigureAnimSize = 44, kFigureAnimCount = 4;
+constexpr uint32_t kFigureModels = 296;                 // its dPyMdlMng_c (+4: the model)
+constexpr uint32_t kModelFile = 524, kModelCharacter = 337, kModelNames = 1912, kModelSetPowerUp = 48;
+constexpr uint32_t kGetResMdl = 0x80239E30u, kGetResAnmTexPat = 0x8023A200u;
+constexpr uint32_t kCharacterType = 0x80354E60u;        // daPyMng_c::mPlayerType[0]
+constexpr uint32_t kCharacterMode = 0x80354E70u;        // daPyMng_c::mPlayerMode, one a character
+constexpr uint32_t kPbSwitchName = 0x80317558u;           // "PB_switch": in every character's file
+
+bool Ram(uint32_t address) {
+    return (address >= 0x80000000u && address < 0x81800000u) || (address >= 0x90000000u && address < 0x98000000u);
+}
+
+uint32_t Guest(uint32_t target, uint32_t r3, uint32_t r4) {
+    GuestInterruptCallbackContext call;
+    CpuContext* cpu = call.get();
+    cpu->gpr[3] = r3;
+    cpu->gpr[4] = r4;
+    InvokeIndirectCpu(target, cpu);
+    return cpu->gpr[3];
+}
+
+} // namespace
+
+// dPyMdlMng_c's constructor (r4: the character).
+extern "C" void func_800D6CC0(CpuContext* ctx);
+extern "C" void NewerMap_ModelConstruct(CpuContext* ctx) {
+    if (ctx->lr >= 0x80E09E24u && ctx->lr < 0x80E0A1B8u) {
+        const int other = OnlineGame::MapFigureCharacter(0);   // another player's figure (online)
+        const uint32_t type = other >= 0 ? static_cast<uint32_t>(other) : Memory::Read32(kCharacterType);
+        if (type <= 3) {
+            ctx->gpr[4] = type;
+        }
+        RT_LOGF(RT_TAG_RUNTIME, "world map: the figure is character %u, power-up %u\n", type,
+                type <= 3 ? Memory::Read32(kCharacterMode + 4 * type) : 0);
+    }
+    func_800D6CC0(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x800D6CC0, NewerMap_ModelConstruct, "NewerMap_ModelConstruct_800d6cc0");
+
+// m3d::anmTexPat_c::create(ResMdl*, ResAnmTexPat*, ...).
+extern "C" void func_80166830(CpuContext* ctx);
+extern "C" void NewerMap_TexPatCreate(CpuContext* ctx) {
+    const uint32_t anim = ctx->gpr[3], mdl = ctx->gpr[4], pat = ctx->gpr[5];
+    const uint32_t made = OnlineGame::MapFigureBeingMade();
+    const uint32_t figure = made != 0 ? made : Memory::Read32(kNewerMapFigure);
+    if (Ram(figure) && anim >= figure + kFigureAnims && anim < figure + kFigureAnims + kFigureAnimSize * kFigureAnimCount &&
+        (Memory::Read32(mdl) == 0 || Memory::Read32(pat) == 0)) {
+        const uint32_t which = (anim - figure - kFigureAnims) / kFigureAnimSize;
+        const uint32_t models = Memory::Read32(figure + kFigureModels);
+        const uint32_t model = Ram(models) ? Memory::Read32(models + 4) : 0;
+        const uint32_t names = Ram(model) ? Memory::Read32(model + kModelNames) : 0;
+        if (Ram(names)) {   // (the file's name, the animations' name, then its four bodies' names)
+            Memory::Write32(mdl, Guest(kGetResMdl, model + kModelFile, Memory::Read32(names + 8 + 4 * which)));
+            Memory::Write32(pat, Guest(kGetResAnmTexPat, model + kModelFile, kPbSwitchName));
+        }
+        if (Memory::Read32(mdl) == 0 || Memory::Read32(pat) == 0) {
+            RT_LOGF(RT_TAG_RUNTIME, "world map: no part %u for this character's figure\n", which);
+        }
+    }
+    func_80166830(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80166830, NewerMap_TexPatCreate, "NewerMap_TexPatCreate_80166830");
+
+// daWMPlayer_c::bindPats(): Newer's swim textures, after each power-up or animation change.
+extern "C" void func_80E0A6F0(CpuContext* ctx);
+#ifndef NSMBW_NEWER_CODE   // a build of the disc's own game has none of Newer's code: never called there
+extern "C" void func_80E0A6F0(CpuContext*) {}
+#endif
+extern "C" void NewerMap_BindPats(CpuContext* ctx) {
+    const uint32_t models = Memory::Read32(ctx->gpr[3] + kFigureModels);
+    const uint32_t model = Ram(models) ? Memory::Read32(models + 4) : 0;
+    const uint32_t type = Memory::Read32(kCharacterType);
+    if (!Ram(model) || Memory::Read8(model + kModelCharacter) == 0) {
+        func_80E0A6F0(ctx);
+        return;
+    }
+    // The map's two power-up changes (as it starts, and from its Items menu) have just put Mario's on.
+    const bool change = (ctx->lr >= 0x80E07D84u && ctx->lr < 0x80E080DCu) || (ctx->lr >= 0x80E091E8u && ctx->lr < 0x80E09274u);
+    if (change && type <= 3) {
+        const uint32_t powerUp = Memory::Read32(kCharacterMode + 4 * type) & 0xFF;
+        Guest(Memory::Read32(Memory::Read32(model) + kModelSetPowerUp), model, powerUp);
+        RT_LOGF(RT_TAG_RUNTIME, "world map: character %u's figure in power-up %u\n", type, powerUp);
+    }
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80E0A6F0, NewerMap_BindPats, "NewerMap_BindPats_80e0a6f0");
+
+// SndAudioMgr::startSound(handle, id, player): Newer's map says everything in Mario's voice (going into a
+// level, jumping, the shop...). The characters' voices are the same list, one after the other (Mario's from
+// 797; his id 804, small Mario's "decide", is his only, and so is 868, "thank you").
+extern "C" void func_80195090(CpuContext* ctx);
+extern "C" void NewerMap_StartSound(CpuContext* ctx) {
+    constexpr uint32_t kFirst = 797, kSmallDecide = 804, kCourseIn = 806, kGetPrize = 864, kThankYou = 868;
+    static constexpr uint32_t kOffset[4] = {0, 71, 142, 212};   // Luigi, blue Toad, yellow Toad (after 804)
+    uint32_t id = ctx->gpr[5];
+    if (id >= kFirst && id <= kThankYou && Memory::Read16(0x80428732u) == 0x003 &&   // on the world map
+        RuntimeProduct::Active().gameId == "SMNE03") {
+        const uint32_t type = Memory::Read32(kCharacterType);
+        if (type >= 1 && type <= 3) {
+            if (id == kSmallDecide) id = kCourseIn;
+            if (id == kThankYou) id = kGetPrize;
+            ctx->gpr[5] = id + kOffset[type] + (id < kSmallDecide ? 1 : 0);
+            static uint32_t s_logs = 0;
+            if (s_logs++ < 40) {
+                RT_LOGF(RT_TAG_RUNTIME, "world map: voice %u is character %u's %u\n", id, type, ctx->gpr[5]);
+            }
+        }
+    }
+    func_80195090(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80195090, NewerMap_StartSound, "NewerMap_StartSound_80195090");

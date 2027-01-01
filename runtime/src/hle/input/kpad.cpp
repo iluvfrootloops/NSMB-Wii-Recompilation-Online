@@ -1,3 +1,4 @@
+#include "online/online_game.h"
 #include "netplay_ui.h"
 #include "settings_overlay.h"
 #include "host_suspend.h"
@@ -279,6 +280,7 @@ void OnGameThread() {
     settings_overlay::FlushGameSound();  // a Settings button's sound, from the game's own thread
     HostSuspend::OnGameThread();         // a backup save before Android's pause, likewise
     GameplayOptions::OnGameThread();     // the Gameplay tab's Power-Up, likewise
+    OnlineGame::OnFrame();               // online play: send this player, pose the others
 }
 
 // Bluetooth passthrough: the game's own KPAD has read the real remote into `count` KPADStatus

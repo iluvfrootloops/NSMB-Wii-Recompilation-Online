@@ -1,3 +1,4 @@
+#include "online/online_game.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -147,6 +148,7 @@ void ConfigureWindowsFatalDialogBehavior() {
 // for a frame, which shows as dropped frames at 60. Run above normal priority, and opt out of
 // Windows' power throttling (EcoQoS), which can slow the process down and coarsen its timers.
 void RaiseWindowsProcessPriority() {
+    if (std::getenv("AURORA_TEST_NOACTIVATE") != nullptr) return;   // (a test beside someone using the PC: tools/quiet.ps1)
     if (!::SetPriorityClass(::GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS)) {
         RT_LOG(RT_TAG_RUNTIME) << "SetPriorityClass failed: " << ::GetLastError() << std::endl;
     }
@@ -1503,6 +1505,10 @@ int RuntimeMain(int argc, char** argv) {
                 NetplaySession::Start(netplay);
             }
             NetplaySession::SetStallHandler(&NetplayUi::OnSessionStall);
+            // Online play through a dedicated server (online/online_game.h): NSMBW_ONLINE.
+            if (!NetplaySession::Active()) {
+                OnlineGame::StartFromEnvironment();
+            }
         }
         // Bluetooth passthrough: look for a USB Bluetooth adapter while the graphics start up. Knows by
         // now whether this run is a LAN session or deterministic, where it stays off.

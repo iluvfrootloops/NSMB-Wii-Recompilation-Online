@@ -217,6 +217,27 @@ void Call(CpuContext* ctx, uint32_t target, uint32_t r3, uint32_t r4 = 0, uint32
     InvokeIndirectCpu(target, ctx);
 }
 
+// A layout's animations, only while it has them (LytBase_c: +0x184 its groups, +0x190 how many): a menu
+// whose layout was never built or is already torn down (the world map going to the title screen) had a
+// button animation started on nothing, and crashed.
+bool LayoutAnimOk(uint32_t layout, uint32_t index) {
+    uint32_t groups = 0, count = 0;
+    if (!Memory::TryRead32(layout + 0x184, groups) || !Memory::TryRead32(layout + 0x190, count)) return false;
+    return groups >= 0x80000000u && groups < 0x81800000u && index < count && count <= 64;
+}
+void AnimeStart(CpuContext* ctx, uint32_t layout, uint32_t index, bool reverse) {
+    if (!LayoutAnimOk(layout, index)) {
+        static int logs = 0;
+        if (logs++ < 10) RT_LOGF(RT_TAG_RUNTIME, "menu: animation %u of a layout without it (%08X): skipped\n", index, layout);
+        return;
+    }
+    Call(ctx, reverse ? kReverseAnimeStartSetup : kAnimeStartSetup, layout, index, 0);
+}
+void AnimeEndAll(CpuContext* ctx, uint32_t layout) {
+    if (!LayoutAnimOk(layout, 0)) return;
+    Call(ctx, kAllAnimeEndSetup, layout);
+}
+
 int Button(uint32_t value) {
     return value <= 2 ? static_cast<int>(value) : 0;
 }
@@ -300,7 +321,7 @@ extern "C" void PauseOpenAnime_8015ad80(CpuContext* ctx) {
     func_8015AD80(ctx);
     if (!Active()) return;
     // The Settings button starts plain like the others.
-    Call(ctx, kReverseAnimeStartSetup, window + kLayout, static_cast<uint32_t>(kOn[kSettings]), 0);
+    AnimeStart(ctx, window + kLayout, static_cast<uint32_t>(kOn[kSettings]), true);
     if (g_reopening) {
         g_reopening = false;
         Memory::Write32(window + kNextButton, kSettings);  // back from the settings window: on Settings
@@ -315,13 +336,13 @@ extern "C" void PauseButtonChange_8015ae70(CpuContext* ctx) {
         func_8015AE70(ctx);
         return;
     }
-    Call(ctx, kAllAnimeEndSetup, window + kLayout);
+    AnimeEndAll(ctx, window + kLayout);
     Memory::Write8(window + kIsAnimating, 1);
     if (active >= 0) {
-        Call(ctx, kAnimeStartSetup, window + kLayout, static_cast<uint32_t>(kOff[Button(static_cast<uint32_t>(active))]), 0);
+        AnimeStart(ctx, window + kLayout, static_cast<uint32_t>(kOff[Button(static_cast<uint32_t>(active))]), false);
     }
     Memory::Write32(window + kActiveButton, next);
-    Call(ctx, kAnimeStartSetup, window + kLayout, static_cast<uint32_t>(kOn[Button(next)]), 0);
+    AnimeStart(ctx, window + kLayout, static_cast<uint32_t>(kOn[Button(next)]), false);
 }
 
 extern "C" void PauseHitAnime_8015b030(CpuContext* ctx) {
@@ -331,7 +352,7 @@ extern "C" void PauseHitAnime_8015b030(CpuContext* ctx) {
         return;
     }
     Memory::Write8(window + kIsAnimating, 1);
-    Call(ctx, kAnimeStartSetup, window + kLayout, static_cast<uint32_t>(kHit[kSettings]), 0);
+    AnimeStart(ctx, window + kLayout, static_cast<uint32_t>(kHit[kSettings]), false);
 }
 
 // The cursor's move: `r4` is the cursor plus or minus one, in the game's numbering (Continue 0, Exit 1);
@@ -416,6 +437,7 @@ void MapChangeState(CpuContext* ctx, uint32_t menu, uint32_t state) {
 bool MapAnimating(uint32_t menu) {
     const uint32_t layout = menu + kLayout;
     const int32_t last = static_cast<int32_t>(Memory::Read32(layout + 0x194));
+    if (last < 0 || !LayoutAnimOk(layout, static_cast<uint32_t>(last))) return false;
     return Memory::Read8(Memory::Read32(layout + 0x188) + static_cast<uint32_t>(last)) != 0;
 }
 
@@ -434,12 +456,16 @@ void MapShowWindow(uint32_t menu, bool shown) {
 
 // The next button up or down in screen order, round at the ends.
 uint32_t MapStep(uint32_t button, bool down) {
+    // (Without Settings: the game's four, Title Screen last; the order with Settings left Title out.)
     static constexpr uint32_t kOrder[5] = {0, 1, 2, kMapSettings, 3};
-    const uint32_t count = MapActive() ? 5 : 4;
+    static constexpr uint32_t kPlain[4] = {0, 1, 2, 3};
+    const bool settings = MapActive();
+    const uint32_t* order = settings ? kOrder : kPlain;
+    const uint32_t count = settings ? 5 : 4;
     uint32_t at = 0;
-    while (at < count && kOrder[at] != button) ++at;
+    while (at < count && order[at] != button) ++at;
     if (at == count) at = 0;
-    return kOrder[(at + (down ? 1 : count - 1)) % count];
+    return order[(at + (down ? 1 : count - 1)) % count];
 }
 
 }  // namespace
@@ -452,9 +478,27 @@ void ReopenMapMenu() noexcept {
 
 }  // namespace MenuSettings
 
+// Without the Settings patch (Newer's own menu: its buttons are not the game's), each of these is the
+// game's own code.
+extern "C" void func_8077AB70(CpuContext* ctx);
+extern "C" void func_8077AD70(CpuContext* ctx);
+extern "C" void func_8077ADC0(CpuContext* ctx);
+extern "C" void func_8077AE90(CpuContext* ctx);
+extern "C" void func_8077AEF0(CpuContext* ctx);
+extern "C" void func_8077AF10(CpuContext* ctx);
+extern "C" void func_8077AF90(CpuContext* ctx);
+extern "C" void func_8077B000(CpuContext* ctx);
+extern "C" void func_8077B010(CpuContext* ctx);
+extern "C" void func_8077B190(CpuContext* ctx);
+extern "C" void func_8077B1A0(CpuContext* ctx);
+extern "C" void func_8077B1C0(CpuContext* ctx);
+extern "C" void func_8077B230(CpuContext* ctx);
+extern "C" void func_8077B290(CpuContext* ctx);
+
 // create: its layout, animations, groups (Settings' four after the game's 19, copies of Quick Save's
 // on, idle, hit and off), panes and messages. Returns whether the layout's resource was there.
 extern "C" void MapMenuCreate_8077ab70(CpuContext* ctx) {
+    if (!MapActive()) { func_8077AB70(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     const uint32_t layout = menu + kLayout;
     g_mapSettings = 0;
@@ -498,6 +542,7 @@ extern "C" void MapMenuCreate_8077ab70(CpuContext* ctx) {
 
 // The game's corner cursor onto the button it goes to.
 extern "C" void MapMenuCursorSetup_8077ad70(CpuContext* ctx) {
+    if (!MapActive()) { func_8077AD70(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     const uint32_t next = Memory::Read32(menu + kMapNext);
     uint32_t pane = 0;
@@ -518,16 +563,17 @@ extern "C" void MapMenuCursorSetup_8077ad70(CpuContext* ctx) {
 
 // StartWait (execute): the world map has opened the menu. Every button plain, the in-animation last.
 extern "C" void MapMenuStartWait_8077adc0(CpuContext* ctx) {
+    if (!MapActive()) { func_8077ADC0(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     const uint32_t layout = menu + kLayout;
-    Call(ctx, kAllAnimeEndSetup, layout);
+    AnimeEndAll(ctx, layout);
     for (uint32_t button = 0; button < 3; ++button) {
-        Call(ctx, kReverseAnimeStartSetup, layout, MapOn(button), 0);
+        AnimeStart(ctx, layout, MapOn(button), true);
     }
     if (MapActive()) {
-        Call(ctx, kReverseAnimeStartSetup, layout, MapOn(kMapSettings), 0);
+        AnimeStart(ctx, layout, MapOn(kMapSettings), true);
     }
-    Call(ctx, kAnimeStartSetup, layout, kMapIn, 0);
+    AnimeStart(ctx, layout, kMapIn, false);
     Memory::Write8(menu + kMapPicked, 0);
     MapShowWindow(menu, true);
     MapChangeState(ctx, menu, kMapStateOpen);
@@ -535,6 +581,7 @@ extern "C" void MapMenuStartWait_8077adc0(CpuContext* ctx) {
 
 // Open (execute): once the in-animation has played, the cursor's button lights up.
 extern "C" void MapMenuOpen_8077ae90(CpuContext* ctx) {
+    if (!MapActive()) { func_8077AE90(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     if (!MapAnimating(menu)) {
         MapChangeState(ctx, menu, kMapStateButtonChange);
@@ -543,6 +590,7 @@ extern "C" void MapMenuOpen_8077ae90(CpuContext* ctx) {
 
 // Open (finalize): the cursor starts on Star Coins, or on Settings when back from its window.
 extern "C" void MapMenuOpenEnd_8077aef0(CpuContext* ctx) {
+    if (!MapActive()) { func_8077AEF0(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     Memory::Write32(menu + kMapNext, g_mapBackToSettings ? kMapSettings : 0);
     Memory::Write32(menu + kMapActive, 0xFFFFFFFFu);
@@ -551,21 +599,23 @@ extern "C" void MapMenuOpenEnd_8077aef0(CpuContext* ctx) {
 
 // ButtonChange (initialize): the old button off (with the cursor sound), the new one on.
 extern "C" void MapMenuButtonChange_8077af10(CpuContext* ctx) {
+    if (!MapActive()) { func_8077AF10(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     const uint32_t layout = menu + kLayout;
-    Call(ctx, kAllAnimeEndSetup, layout);
+    AnimeEndAll(ctx, layout);
     const int32_t active = static_cast<int32_t>(Memory::Read32(menu + kMapActive));
     if (active >= 0) {
         MapSound(ctx, kSeCursor);
-        Call(ctx, kAnimeStartSetup, layout, MapOff(static_cast<uint32_t>(active)), 0);
+        AnimeStart(ctx, layout, MapOff(static_cast<uint32_t>(active)), false);
     }
     const uint32_t next = Memory::Read32(menu + kMapNext);
     Memory::Write32(menu + kMapActive, next);
-    Call(ctx, kAnimeStartSetup, layout, MapOn(next), 0);
+    AnimeStart(ctx, layout, MapOn(next), false);
 }
 
 // ButtonChange (execute): once the new button is on, the menu takes input.
 extern "C" void MapMenuButtonChanged_8077af90(CpuContext* ctx) {
+    if (!MapActive()) { func_8077AF90(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     if (!MapAnimating(menu)) {
         MapChangeState(ctx, menu, kMapStatePauseDisp);
@@ -574,12 +624,14 @@ extern "C" void MapMenuButtonChanged_8077af90(CpuContext* ctx) {
 
 // PauseDisp (initialize): the cursor is placed again.
 extern "C" void MapMenuPauseDispBegin_8077b000(CpuContext* ctx) {
+    if (!MapActive()) { func_8077B000(ctx); return; }  // the menu as the game has it (Newer's own)
     Memory::Write8(ctx->gpr[3] + kMapPlaceCursor, 1);
 }
 
 // PauseDisp (execute), its input: up and down through the buttons, + (or the game's other way out)
 // closes, 2 or A picks.
 extern "C" void MapMenuInput_8077b010(CpuContext* ctx) {
+    if (!MapActive()) { func_8077B010(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     Memory::Write8(menu + kMapPicked, 0);
     if (Memory::Read8(menu + kMapLocked) != 0) {
@@ -611,25 +663,28 @@ extern "C" void MapMenuInput_8077b010(CpuContext* ctx) {
 
 // PauseDisp (finalize): the cursor goes.
 extern "C" void MapMenuPauseDispEnd_8077b190(CpuContext* ctx) {
+    if (!MapActive()) { func_8077B190(ctx); return; }  // the menu as the game has it (Newer's own)
     Call(ctx, kSelectCursorCancel, Memory::Read32(kSelectCursor), 4);
 }
 
 // Hit (initialize): the picked button's hit animation.
 extern "C" void MapMenuHit_8077b1a0(CpuContext* ctx) {
+    if (!MapActive()) { func_8077B1A0(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     g_mapSettings = 0;
-    Call(ctx, kAnimeStartSetup, menu + kLayout, MapHit(Memory::Read32(menu + kMapNext)), 0);
+    AnimeStart(ctx, menu + kLayout, MapHit(Memory::Read32(menu + kMapNext)), false);
 }
 
 // Hit (execute): once it has played, the menu closes with the button picked. For Settings the menu
 // goes out instead, the settings window opens once it's gone, and when that has closed the menu opens
 // again.
 extern "C" void MapMenuHitWait_8077b1c0(CpuContext* ctx) {
+    if (!MapActive()) { func_8077B1C0(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     if (MapActive() && Memory::Read32(menu + kMapNext) == kMapSettings) {
         if (g_mapSettings == 0 && !MapAnimating(menu)) {
-            Call(ctx, kAllAnimeEndSetup, menu + kLayout);
-            Call(ctx, kAnimeStartSetup, menu + kLayout, kMapOut, 0);
+            AnimeEndAll(ctx, menu + kLayout);
+            AnimeStart(ctx, menu + kLayout, kMapOut, false);
             g_mapSettings = 1;
         } else if (g_mapSettings == 1 && !MapAnimating(menu)) {
             MapShowWindow(menu, false);
@@ -653,14 +708,16 @@ extern "C" void MapMenuHitWait_8077b1c0(CpuContext* ctx) {
 
 // Exit (initialize): the close sound and the out animation.
 extern "C" void MapMenuExit_8077b230(CpuContext* ctx) {
+    if (!MapActive()) { func_8077B230(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     MapSound(ctx, kSeMenuClose);
-    Call(ctx, kAllAnimeEndSetup, menu + kLayout);
-    Call(ctx, kAnimeStartSetup, menu + kLayout, kMapOut, 0);
+    AnimeEndAll(ctx, menu + kLayout);
+    AnimeStart(ctx, menu + kLayout, kMapOut, false);
 }
 
 // Exit (execute): once it has played, the menu is closed and hidden, waiting to be opened.
 extern "C" void MapMenuExitWait_8077b290(CpuContext* ctx) {
+    if (!MapActive()) { func_8077B290(ctx); return; }  // the menu as the game has it (Newer's own)
     const uint32_t menu = ctx->gpr[3];
     if (!MapAnimating(menu)) {
         Memory::Write8(menu + kMapOpen, 0);

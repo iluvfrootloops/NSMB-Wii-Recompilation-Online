@@ -1,3 +1,4 @@
+#include "online/online_game.h"
 #include "netplay/game_layout.h"
 #include "netplay_lobby.h"
 #include "netplay_ui.h"
@@ -1549,6 +1550,8 @@ void DrawStartupScreen() {
         constexpr const char* kTitle = "Made by WitherBlitz";
         constexpr const char* kCredit =
             "Code from WiiCompiled used and modified by an LLM to make this port possible.";
+        // The online multiplayer's author: under the credits, as large as the title.
+        constexpr const char* kOnline = "Online mod by iluvfrootloops";
         // At the bottom of the screen.
         constexpr const char* kReport = "Report any bugs you find to my github page!";
         static const std::shared_ptr<GameLayout::Font> titleFont = GameLayout::LoadFont("mj2d01_marioFont_64_IA4.brfnt");
@@ -1577,6 +1580,9 @@ void DrawStartupScreen() {
                 GameLayout::DrawText(list, view, *bodyFont, line, 0.0f, y, 26.0f, 0xFFFFFFFFu, 0xFFFFFFFFu, 1.0f, 1, 1);
                 y -= lineHeight;
             }
+            GameLayout::DrawText(list, view, *titleFont, GameLayout::Utf16(kOnline), 0.0f, y - 30.0f, 46.0f, 0xFFFF00FFu,
+                                 0xFF8C00FFu, 1.0f, 1, 1);
+            y -= 64.0f;
             if (shaderLine[0] != '\0') {
                 GameLayout::DrawText(list, view, *bodyFont, GameLayout::Utf16(shaderLine), 0.0f, y - 22.0f, 20.0f,
                                      0xB4BECAFFu, 0xB4BECAFFu, 1.0f, 1, 1);
@@ -1600,6 +1606,11 @@ void DrawStartupScreen() {
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
             ImGui::TextUnformatted(kCredit);
             ImGui::PopTextWrapPos();
+            ImGui::SetWindowFontScale(1.25f);
+            ImGui::SetCursorPos(ImVec2(std::max(0.0f, (viewport->Size.x - ImGui::CalcTextSize(kOnline).x) * 0.5f),
+                                       ImGui::GetCursorPosY() + titleSize.y * 0.8f));
+            ImGui::TextUnformatted(kOnline);
+            ImGui::SetWindowFontScale(1.0f);
             startY = ImGui::GetCursorPosY();
             const ImVec2 reportSize = ImGui::CalcTextSize(kReport);
             ImGui::SetCursorPos(ImVec2(std::max(0.0f, (viewport->Size.x - reportSize.x) * 0.5f),
@@ -1883,6 +1894,9 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         }
         if (NetplayUi::HandleSdlEvent(ev->sdl)) {
             continue;  // typing into Join's Direct Connection box
+        }
+        if (OnlineGame::HandleSdlEvent(ev->sdl)) {
+            continue;  // online play's hotkeys (F5-F7)
         }
         if (g_rebind.active && (IsToggleKey(ev->sdl, SDL_SCANCODE_BACKSPACE) ||
                                 IsToggleKey(ev->sdl, SDL_SCANCODE_DELETE))) {
@@ -2560,6 +2574,14 @@ void DrawShaderLoading(uint32_t built, uint32_t total) {
         ImGui::SetCursorPos(ImVec2((viewport->Size.x - countSize.x) * 0.5f,
                                    barMax.y - viewport->Pos.y + countSize.y * 0.6f));
         ImGui::TextUnformatted(count);
+        // Who made the online multiplayer: at the foot of the screen, dimmer than the rest.
+        constexpr const char* kCredit = "Online mod by iluvfrootloops";
+        ImGui::SetWindowFontScale(1.0f * ui);
+        const ImVec2 creditSize = ImGui::CalcTextSize(kCredit);
+        ImGui::SetCursorPos(ImVec2((viewport->Size.x - creditSize.x) * 0.5f, viewport->Size.y - creditSize.y * 2.2f));
+        ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(170, 170, 170, 255));
+        ImGui::TextUnformatted(kCredit);
+        ImGui::PopStyleColor();
     }
     ImGui::End();
     ImGui::PopStyleColor();

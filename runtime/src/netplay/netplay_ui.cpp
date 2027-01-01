@@ -1,9 +1,12 @@
+#include "online/online_client.h"
+#include "online/online_game.h"
 #include "netplay_ui.h"
 
 #include "hle/gameplay_options.h"
 #include "hle/nsmbw_menu_settings.h"
 #include "netplay/game_layout.h"
 #include "netplay/game_menus.h"
+#include "netplay/net_socket.h"
 #include "netplay/world_map_nav.h"
 #include "netplay_lobby.h"
 #include "netplay_session.h"
@@ -18,6 +21,7 @@
 #include "hd_texture_pack.h"
 #include "key_caps.h"
 #include "prompt_style.h"
+#include "runtime_config.h"
 #include "test_pad.h"
 #include "keybinds.h"
 #include "settings_overlay.h"
@@ -25,6 +29,7 @@
 #include "updater.h"
 
 #include <imgui.h>
+#include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_keyboard.h>
 
@@ -40,6 +45,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -65,8 +71,9 @@ constexpr uint32_t kLeft = 0x0001, kRight = 0x0002, kDown = 0x0004, kUp = 0x0008
 // The same D-pad by screen direction, for a remote held sideways (D-pad under the left thumb).
 constexpr uint32_t kScreenLeft = kUp, kScreenRight = kDown, kScreenUp = kRight, kScreenDown = kLeft;
 
-// None is Couch, the game's own screens. Every other screen is part of LAN play.
-enum class Screen { None, Lan, ChooseFile, Count, Rooms, Room, Message, Settings };
+// None is the game's own screens (Couch, or Online once connected). Online asks for the server; Lan to
+// Room are LAN play, which the file select does not offer any more.
+enum class Screen { None, Lan, ChooseFile, Count, Rooms, Room, Message, Settings, Online };
 
 constexpr uint16_t kSceneBoot = 0x000;       // the strap screen ("Hold the Wii Remote sideways")
 constexpr uint16_t kSceneStage = 0x005;      // a course, or the title screen's
@@ -85,9 +92,9 @@ enum Event : uint32_t {
 struct Ui {
     Screen screen = Screen::None;
     int cursor = 0;
-    bool toggleShown = false;    // the LAN / Couch toggle is on the file select right now
+    bool toggleShown = false;    // the Couch / Online toggle is on the file select right now
     bool toggleFocus = false;    // the cursor is on the top bar (moved up from the files): the remote is ours
-    int topItem = 0;             // which of the top bar: 0 the Couch / LAN toggle, 1 the settings gear
+    int topItem = 0;             // which of the top bar: 0 the Couch / Online toggle, 1 the settings gear
     uint32_t prevHold = 0;       // channel 1's buttons at the last read
     uint32_t events = 0;         // menu events since the last frame
     bool swallowConfirm = false; // keep a confirm press from the game until it is released
@@ -138,12 +145,30 @@ void AddHitEvent(float x, float y, float w, float h, int cursor, uint32_t event)
     g_hits.push_back(Hit{x, y, w, h, cursor, event});
 }
 
-// Join's Direct Connection address box (desktop; Android asks with a dialog of its own).
+// A line of text typed on the keyboard: Join's Direct Connection address, or one of the Online window's
+// fields (desktop; Android asks with a dialog of its own).
 struct AddressEntry {
     bool open = false;
     std::string text;
+    int field = -1;          // the Online window's field (OnlineField), -1 Direct Connection
+    size_t most = 64;        // characters it takes
+    int closedFrames = 0;    // just closed: the key that did it is not a button press too
 };
 AddressEntry g_entry;
+
+// The Online window (DrawOnline): what is typed into it, and the connection it is making.
+enum OnlineField { kOnlineServer = 0, kOnlineRoom = 1, kOnlineName = 2, kOnlineConnect = 3, kOnlineBack = 4 };
+struct OnlineForm {
+    bool loaded = false;
+    std::string text[3];     // the server, the room, the name
+    bool connecting = false;
+    double since = 0;        // when Connect was pressed (ImGui::GetTime)
+    int asked = -1;          // Android: the field its dialog was opened for
+    uint32_t key = 0;        // Enter or Esc on the keyboard, as the menu event it is here
+    int keyIn = 0;           // frames until it counts: by then the remote's + they also are is known as held
+};
+OnlineForm g_online;
+constexpr double kOnlineWait = 8.0;   // seconds without an answer: given up
 std::mutex g_enteredMutex;
 std::string g_entered;          // Android: the dialog's address, for the next frame
 std::atomic<bool> g_hasEntered{false};
@@ -387,6 +412,7 @@ const char* ScreenName(Screen screen) {
     case Screen::Room: return "room";
     case Screen::Message: return "message";
     case Screen::Settings: return "settings";
+    case Screen::Online: return "online";
     }
     return "?";
 }
@@ -883,9 +909,9 @@ std::string PlayerLine(uint8_t slot, const std::string& name, bool you) {
 }
 
 // ---------------------------------------------------------------- screens
-// The LAN / Couch toggle in the empty right half of the file select's title bar: one of the game's
+// The Couch / Online toggle in the empty right half of the file select's title bar: one of the game's
 // green buttons, reached by moving up from the top file. Couch is the game as it is; pressing it
-// switches to LAN (Join or Create Room), and back to Couch from any LAN step on the file select.
+// asks for the server and connects (Online), and pressing it again leaves the server.
 constexpr float kToggleX = 214.0f, kToggleY = 192.0f, kToggleW = 166.0f;
 constexpr float kGearY = kToggleY;
 
@@ -1518,11 +1544,10 @@ void PressUpdate() {
 
 void DrawToggle(const Canvas& c) {
     DrawUpdate(c);
-    // Under a message that returns to Couch (a failed update), the toggle still says Couch.
-    const bool lan = g_ui.screen != Screen::None && g_ui.screen != Screen::Settings &&
-                     !(g_ui.screen == Screen::Message && g_ui.afterMessage == Screen::None);
+    const bool online = OnlineGame::Active() || g_ui.screen == Screen::Online ||
+                        (g_ui.screen == Screen::Message && g_ui.afterMessage == Screen::Online);
     Text(c, "Play:", kToggleX - kToggleW / 2 - 12, kToggleY, 24, 2, 0xFFFFFFFFu);
-    Button(c, lan ? "LAN" : "Couch", kToggleX, kToggleY, kToggleW, g_ui.toggleFocus && g_ui.topItem == 0, true,
+    Button(c, online ? "Online" : "Couch", kToggleX, kToggleY, kToggleW, g_ui.toggleFocus && g_ui.topItem == 0, true,
            g_ui.frame);
     // Settings: the pause window's own button (as in the pause window and the world map's menu), with a cog.
     PauseButton(c, 900, "", kGearX, kGearY, kGearW, 50, g_ui.toggleFocus && g_ui.topItem == 1, true);
@@ -3127,6 +3152,38 @@ void DrawCountHint(const Canvas& c) {
     }
 }
 
+// The size a line of text has to be drawn at to stay within `room` units: `size`, or less.
+float FitText(const std::string& text, float size, float room) {
+    Assets& a = GetAssets();
+    if (!GameLayout::FontReady(a.message.get()) || text.empty()) {
+        return size;
+    }
+    const float width = GameLayout::MeasureText(*a.message, Utf16(UiText::Tr(text)), size);
+    return width > room ? size * room / width : size;
+}
+
+// The box a line is typed into, over the window that asked for it (AddressEntry).
+void DrawEntry(const Canvas& c, const char* title, const char* placeholder, const char* hint, const char* keys) {
+    if (g_entry.open) {
+        Veil(c);
+        Window(c, 240, 520);
+        Title(c, title, 0, 80, 34);
+        const float boxW = 400, boxH = 46, boxY = 14;
+        const ImVec2 a = ToScreen(c, -boxW / 2, boxY + boxH / 2), b = ToScreen(c, boxW / 2, boxY - boxH / 2);
+        c.list->AddRectFilled(a, b, IM_COL32(20, 40, 90, static_cast<int>(235 * c.alpha)), 8 * c.view.scale);
+        c.list->AddRect(a, b, IM_COL32(60, 60, 60, static_cast<int>(255 * c.alpha)), 8 * c.view.scale, 0,
+                        2 * c.view.scale);
+        const bool caret = (g_ui.frame / 30) % 2 == 0;
+        const std::string shown = g_entry.text.empty() && !caret ? std::string(" ") : g_entry.text + (caret ? "|" : " ");
+        // Long ones shrink to stay in the box.
+        const std::string line = g_entry.text.empty() && !caret ? UiText::Tr(placeholder) : shown;
+        Text(c, line, 0, boxY, FitText(line, 28, boxW - 20), 1,
+             g_entry.text.empty() && !caret ? 0xA0A0A0FFu : 0xFFFFFFFFu);
+        Text(c, hint, 0, -40, 20);
+        Text(c, keys, 0, -70, 20);
+    }
+}
+
 void DrawRooms(const Canvas& c, const NetplayLobby::Snapshot& lobby) {
     const float height = 390;
     Window(c, height, 560);
@@ -3167,22 +3224,8 @@ void DrawRooms(const Canvas& c, const NetplayLobby::Snapshot& lobby) {
     }
     Text(c, "(1) Back", 225, -height / 2 + 22, 22, 2);
     AddHit(175, -height / 2 + 22, 140, 44, -1, true);
-    if (g_entry.open) {
-        Veil(c);
-        Window(c, 240, 520);
-        Title(c, "Direct Connection", 0, 80, 34);
-        const float boxW = 400, boxH = 46, boxY = 14;
-        const ImVec2 a = ToScreen(c, -boxW / 2, boxY + boxH / 2), b = ToScreen(c, boxW / 2, boxY - boxH / 2);
-        c.list->AddRectFilled(a, b, IM_COL32(20, 40, 90, static_cast<int>(235 * c.alpha)), 8 * c.view.scale);
-        c.list->AddRect(a, b, IM_COL32(60, 60, 60, static_cast<int>(255 * c.alpha)), 8 * c.view.scale, 0,
-                        2 * c.view.scale);
-        const bool caret = (g_ui.frame / 30) % 2 == 0;
-        const std::string shown = g_entry.text.empty() && !caret ? std::string(" ") : g_entry.text + (caret ? "|" : " ");
-        Text(c, g_entry.text.empty() && !caret ? UiText::Tr("IP:Port") : shown, 0, boxY, 28, 1,
-             g_entry.text.empty() && !caret ? 0xA0A0A0FFu : 0xFFFFFFFFu);
-        Text(c, "The host's IP:Port, shown at the top of its room.", 0, -40, 20);
-        Text(c, "Enter connects, Esc cancels.", 0, -70, 20);
-    }
+    DrawEntry(c, "Direct Connection", "IP:Port", "The host's IP:Port, shown at the top of its room.",
+              "Enter connects, Esc cancels.");
 }
 
 void DrawRoom(const Canvas& c, const NetplayLobby::Snapshot& lobby) {
@@ -3231,6 +3274,48 @@ void DrawRoom(const Canvas& c, const NetplayLobby::Snapshot& lobby) {
         Button(c, "Leave", 0, -height / 2 + 43.0f, 232, true, true, g_ui.frame);
         AddHit(0, -height / 2 + 43.0f, 240, 60, 0);
     }
+}
+
+// The Online window: the server, the room and the player's name, and Connect.
+void DrawOnline(const Canvas& c) {
+    const float height = 400;
+    Window(c, height, 560);
+    Title(c, "Online", 0, height / 2 - 40, 40);
+    static const char* const kLabels[3] = {"Server", "Room", "Name"};
+    for (int i = 0; i < 3; ++i) {
+        const float y = height / 2 - 104 - i * 56, boxX = 55, boxW = 390, boxH = 42;
+        Text(c, kLabels[i], boxX - boxW / 2 - 14, y, 28, 2);
+        const ImVec2 a = ToScreen(c, boxX - boxW / 2, y + boxH / 2), b = ToScreen(c, boxX + boxW / 2, y - boxH / 2);
+        const int alpha = static_cast<int>((g_online.connecting ? 130 : 235) * c.alpha);
+        c.list->AddRectFilled(a, b, IM_COL32(20, 40, 90, alpha), 8 * c.view.scale);
+        const std::string& text = g_online.text[i];
+        const std::string shown = text.empty() ? (i == kOnlineServer ? "IP address or name" : "") : text;
+        Text(c, shown, boxX, y, FitText(shown, 27, boxW - 20), 1, text.empty() ? 0xA0A0A0FFu : 0xFFFFFFFFu);
+        if (!g_online.connecting) {
+            AddHit(boxX, y, boxW, 54, i);
+            if (g_ui.cursor == i) {
+                // (outlined too: Newer's cursor has no corners to show, only its buttons grow)
+                const int glow = static_cast<int>((170 + 85 * Pulse(g_ui.frame)) * c.alpha);
+                c.list->AddRect(a, b, IM_COL32(255, 224, 64, glow), 8 * c.view.scale, 0, 3 * c.view.scale);
+                Cursor(c, boxX, y, boxW + 6, boxH + 6, g_ui.frame);
+            }
+        }
+    }
+    if (g_online.connecting) {
+        Text(c, UiText::Tr("Connecting") + std::string((g_ui.frame / 20) % 4, '.'), 0, -height / 2 + 102, 24, 1, 0xFFF0B0FFu);
+        Button(c, "Cancel", 0, -height / 2 + 43.0f, 232, true, true, g_ui.frame);
+        AddHit(0, -height / 2 + 43.0f, 240, 60, kOnlineBack, true);
+        return;
+    }
+    Text(c, "Everyone uses the same server and room.", 0, -height / 2 + 102, 22, 1, 0xFFF0B0FFu);
+    ButtonPair(c, "Connect", "Back", height, g_ui.cursor - kOnlineConnect);
+    g_hits[g_hits.size() - 2].cursor = kOnlineConnect;   // (ButtonPair's are 0 and 1)
+    g_hits.back() = Hit{126, -height / 2 + 43.0f, 240, 60, kOnlineBack, static_cast<uint32_t>(kEvBack)};
+    static const char* const kHints[3] = {"The server's address, with :port if it isn't 52140.",
+                                          "Players in the same room play together.",
+                                          "The others see it over your player."};
+    const int field = std::clamp(g_entry.field, 0, 2);
+    DrawEntry(c, kLabels[field], "", kHints[field], "Enter keeps it, Esc cancels.");
 }
 
 void DrawMessage(const Canvas& c) {
@@ -3304,6 +3389,152 @@ void DrawSession(ImDrawList* list) {
 }
 
 // ---------------------------------------------------------------- logic
+// What the Online window starts with: the connection of this run (NSMBW_ONLINE), what the last one was
+// made with, or online.cfg beside the program, where "Play Online.bat" of earlier builds kept it.
+void LoadOnlineForm() {
+    if (g_online.loaded) {
+        return;
+    }
+    g_online.loaded = true;
+    std::string* text = g_online.text;
+    if (OnlineGame::Active()) {
+        const OnlineClient::Config& now = OnlineClient::GetConfig();
+        text[kOnlineServer] = now.server;
+        text[kOnlineRoom] = now.room;
+        text[kOnlineName] = now.name;
+    } else {
+        const auto& saved = RuntimeConfigFile::Get();
+        text[kOnlineServer] = saved.onlineServer.value_or("");
+        text[kOnlineRoom] = saved.onlineRoom.value_or("");
+        text[kOnlineName] = saved.onlineName.value_or("");
+        const auto dir = RuntimeConfigFile::ExecutableDirectory();
+        if (!saved.onlineServer && dir) {
+            std::ifstream old(*dir / "online.cfg");
+            std::string line;
+            while (std::getline(old, line)) {
+                const size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string key = line.substr(0, eq), value = RuntimeConfigFile::Trim(line.substr(eq + 1));
+                if (key == "SERVER") text[kOnlineServer] = value;
+                if (key == "ROOM") text[kOnlineRoom] = value;
+                if (key == "NAME") text[kOnlineName] = value;
+            }
+        }
+    }
+    if (text[kOnlineRoom].empty()) text[kOnlineRoom] = "default";
+    if (text[kOnlineName].empty()) text[kOnlineName] = Netplay::DeviceName();
+    text[kOnlineRoom].resize(std::min(text[kOnlineRoom].size(), OnlineProto::kRoomLen - 1));
+    text[kOnlineName].resize(std::min(text[kOnlineName].size(), OnlineProto::kNameLen - 1));
+}
+
+// One of the Online window's fields typed: on the keyboard (HandleSdlEvent), or Android's dialog.
+void SetOnlineField(int field, const std::string& typed) {
+    if (field < 0 || field > 2) {
+        return;
+    }
+    const size_t most = field == kOnlineRoom   ? OnlineProto::kRoomLen - 1
+                        : field == kOnlineName ? OnlineProto::kNameLen - 1
+                                               : 64;
+    const std::string text = RuntimeConfigFile::Trim(typed).substr(0, most);
+    if (text.empty()) {
+        return;  // nothing typed: as it was
+    }
+    g_online.text[field] = text;
+    g_ui.cursor = field == kOnlineServer ? static_cast<int>(kOnlineConnect) : field;
+}
+
+void AskOnlineField(int field) {
+#if defined(__ANDROID__)
+    static const char* const kLabels[3] = {"Server", "Room", "Name"};
+    g_online.asked = field;
+    AndroidBridge::AskDirectAddress(UiText::Tr(kLabels[field]), g_online.text[field]);
+#else
+    g_entry.open = true;
+    g_entry.field = field;
+    g_entry.text = g_online.text[field];
+    g_entry.most = field == kOnlineRoom ? OnlineProto::kRoomLen - 1 : field == kOnlineName ? OnlineProto::kNameLen - 1 : 64;
+    if (SDL_Window* window = SDL_GetKeyboardFocus()) {
+        SDL_StartTextInput(window);
+    }
+#endif
+}
+
+void OnlineConnect() {
+    if (g_online.text[kOnlineServer].empty()) {
+        settings_overlay::PlayGameSound(settings_overlay::kGameSoundInvalid);
+        g_ui.cursor = kOnlineServer;
+        return;
+    }
+    settings_overlay::PlayGameSound(settings_overlay::kGameSoundDecide);
+    if (!OnlineGame::Start(g_online.text[kOnlineServer], g_online.text[kOnlineRoom], g_online.text[kOnlineName])) {
+        ShowMessage("Couldn't open a network connection.", Screen::Online);
+        return;
+    }
+    g_online.connecting = true;
+    g_online.since = ImGui::GetTime();
+}
+
+void HandleOnline(bool left, bool right, bool up, bool down, bool confirm, bool back) {
+    if (g_online.connecting) {
+        OnlineClient::View view;
+        OnlineClient::GetView(view);
+        const char* failed = view.roomFull       ? "That room is full."
+                             : view.noSuchServer ? "Couldn't find that server."
+                             : ImGui::GetTime() - g_online.since > kOnlineWait ? "The server didn't answer."
+                                                                               : nullptr;
+        if (view.connected) {
+            g_online.connecting = false;
+            RuntimeConfigFile::SetOnline(g_online.text[kOnlineServer], g_online.text[kOnlineRoom], g_online.text[kOnlineName]);
+            Show(Screen::None);  // Online: the cursor is back on the files, to pick one
+        } else if (back || confirm || failed != nullptr) {
+            g_online.connecting = false;
+            OnlineGame::Stop();
+            settings_overlay::PlayGameSound(failed != nullptr ? settings_overlay::kGameSoundInvalid
+                                                              : settings_overlay::kGameSoundBack);
+            if (failed != nullptr) {
+                ShowMessage(failed, Screen::Online);
+            }
+        }
+        return;
+    }
+    if (g_entry.open) {
+        return;  // the box takes the keyboard (HandleSdlEvent)
+    }
+    if (g_entry.closedFrames > 0) {
+        --g_entry.closedFrames;
+        return;
+    }
+    if (g_hasEntered.exchange(false)) {
+        std::string typed;
+        {
+            std::lock_guard<std::mutex> lock(g_enteredMutex);
+            typed = g_entered;
+        }
+        SetOnlineField(g_online.asked, typed);
+        g_online.asked = -1;
+    }
+    const int before = g_ui.cursor;
+    if (up) g_ui.cursor = g_ui.cursor >= kOnlineConnect ? static_cast<int>(kOnlineName) : std::max(0, g_ui.cursor - 1);
+    if (down && g_ui.cursor < kOnlineConnect) ++g_ui.cursor;
+    if (left && g_ui.cursor == kOnlineBack) g_ui.cursor = kOnlineConnect;
+    if (right && g_ui.cursor == kOnlineConnect) g_ui.cursor = kOnlineBack;
+    if (g_ui.cursor != before) {
+        settings_overlay::PlayGameSound(settings_overlay::kGameSoundCursor);
+    }
+    if (back || (confirm && g_ui.cursor == kOnlineBack)) {
+        // Back to Couch, with the cursor still on the toggle.
+        settings_overlay::PlayGameSound(settings_overlay::kGameSoundBack);
+        Show(Screen::None);
+        g_ui.toggleFocus = true;
+        g_ui.topItem = 0;
+    } else if (confirm && g_ui.cursor == kOnlineConnect) {
+        OnlineConnect();
+    } else if (confirm) {
+        settings_overlay::PlayGameSound(settings_overlay::kGameSoundDecide);
+        AskOnlineField(g_ui.cursor);
+    }
+}
+
 void HandleEvents(const NetplayLobby::Snapshot& lobby) {
     const uint32_t ev = g_ui.events;
     g_ui.events = 0;
@@ -3396,6 +3627,8 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
                                             UiText::Tr("The host's IP:Port, shown at the top of its room."));
 #else
             g_entry.open = true;
+            g_entry.field = -1;
+            g_entry.most = 64;
             if (SDL_Window* window = SDL_GetKeyboardFocus()) {
                 SDL_StartTextInput(window);
             }
@@ -3431,22 +3664,36 @@ void HandleEvents(const NetplayLobby::Snapshot& lobby) {
     case Screen::Message:
         if (confirm || back) {
             NetplayLobby::Stop();
-            Show(g_ui.afterMessage);
+            Show(g_ui.afterMessage, g_ui.afterMessage == Screen::Online ? static_cast<int>(kOnlineConnect) : 0);
         }
         break;
     case Screen::Settings:
         HandleSettings(left, right, up, down, confirm, back);
+        break;
+    case Screen::Online:
+        HandleOnline(left, right, up, down, confirm, back);
         break;
     case Screen::None:
         break;
     }
 }
 
-// The Couch / LAN button pressed (by the remote or a tap).
+// The Couch / Online button pressed (by the remote or a tap).
 void PressToggle() {
     if (g_ui.screen == Screen::None) {
+        LoadOnlineForm();
+        if (OnlineGame::Active()) {
+            settings_overlay::PlayGameSound(settings_overlay::kGameSoundBack);
+            OnlineGame::Stop();  // Online -> Couch
+            return;
+        }
+        settings_overlay::PlayGameSound(settings_overlay::kGameSoundDecide);
         g_ui.toggleFocus = false;
-        Show(Screen::Lan);  // Couch -> LAN: Join or Create Room
+        g_hasEntered = false;
+        g_online.connecting = false;
+        g_online.keyIn = 0;
+        // Couch -> Online: the server, room and name, as last time; one press more connects.
+        Show(Screen::Online, g_online.text[kOnlineServer].empty() ? kOnlineServer : kOnlineConnect);
     } else {
         NetplayLobby::Stop();
         Show(Screen::None);  // LAN (picking the room's save) -> Couch
@@ -3867,6 +4114,7 @@ bool Playing() {
 
 static void CloseAddressEntry() {
     g_entry.open = false;
+    g_entry.closedFrames = 12;
     g_entry.text.clear();
     if (SDL_Window* window = SDL_GetKeyboardFocus()) {
         SDL_StopTextInput(window);
@@ -3875,20 +4123,42 @@ static void CloseAddressEntry() {
 
 bool HandleSdlEvent(const SDL_Event& event) {
     if (!g_entry.open) {
+        // The Online window and its messages: Enter picks and Esc goes back (to the game both are +).
+        if ((g_ui.screen == Screen::Online || (g_ui.screen == Screen::Message && g_ui.afterMessage == Screen::Online)) &&
+            event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && g_entry.closedFrames == 0) {
+            const SDL_Scancode code = event.key.scancode;
+            if (code == SDL_SCANCODE_RETURN || code == SDL_SCANCODE_KP_ENTER || code == SDL_SCANCODE_ESCAPE) {
+                g_online.key = code == SDL_SCANCODE_ESCAPE ? kEvBack : kEvConfirm;
+                g_online.keyIn = 3;
+                return true;
+            }
+        }
         return false;
     }
-    if (event.type == SDL_EVENT_TEXT_INPUT && event.text.text != nullptr) {
-        for (const char* p = event.text.text; *p != '\0'; ++p) {
+    // A room or a name takes any plain character, an address only what addresses are made of.
+    const auto type = [](const char* text) {
+        const bool any = g_entry.field == kOnlineRoom || g_entry.field == kOnlineName;
+        for (const char* p = text; *p != '\0'; ++p) {
             const char ch = *p;
             const bool allowed = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                                 ch == '.' || ch == ':' || ch == '-' || ch == '_';
-            if (allowed && g_entry.text.size() < 64) {
+                                 ch == '.' || ch == ':' || ch == '-' || ch == '_' || (any && ch >= ' ' && ch <= '~');
+            if (allowed && g_entry.text.size() < g_entry.most) {
                 g_entry.text += ch;
             }
         }
+    };
+    if (event.type == SDL_EVENT_TEXT_INPUT && event.text.text != nullptr) {
+        type(event.text.text);
         return true;
     }
     if (event.type == SDL_EVENT_KEY_DOWN) {
+        if (event.key.key == SDLK_V && (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) != 0) {
+            if (char* pasted = SDL_GetClipboardText()) {
+                type(pasted);
+                SDL_free(pasted);
+            }
+            return true;
+        }
         switch (event.key.scancode) {
         case SDL_SCANCODE_BACKSPACE:
             if (!g_entry.text.empty()) g_entry.text.pop_back();
@@ -3896,8 +4166,13 @@ bool HandleSdlEvent(const SDL_Event& event) {
         case SDL_SCANCODE_RETURN:
         case SDL_SCANCODE_KP_ENTER: {
             const std::string text = g_entry.text;
+            const int field = g_entry.field;
             CloseAddressEntry();
-            NetplayLobby::ConnectDirect(text);
+            if (field >= 0) {
+                SetOnlineField(field, text);
+            } else {
+                NetplayLobby::ConnectDirect(text);
+            }
             break;
         }
         case SDL_SCANCODE_ESCAPE:
@@ -4199,6 +4474,9 @@ void ScriptedTaps() {
 void Draw() {
     // The game's button prompts as the input last used shows them (key_caps.h); every screen, LAN too.
     KeyCaps::Update();
+    if (g_ui.screen != Screen::Online) {  // (its window says how the connection goes)
+        OnlineGame::DrawOverlay(g_ui.toggleShown);
+    }
     TestPad::Update();
     DumpProfiles();
     DumpEffects();
@@ -4245,8 +4523,18 @@ void Draw() {
         if (g_ui.screen == Screen::Lan || g_ui.screen == Screen::ChooseFile || g_ui.screen == Screen::Count) {
             Show(Screen::None);
         }
+        if (g_ui.screen == Screen::Online) {
+            if (g_online.connecting) {
+                g_online.connecting = false;
+                OnlineGame::Stop();
+            }
+            if (g_entry.open) {
+                CloseAddressEntry();
+            }
+            Show(Screen::None);
+        }
     }
-    // The LAN / Couch toggle: on the file select while it waits for a pick (also under LAN's windows).
+    // The Couch / Online toggle: on the file select while it waits for a pick (also under its windows).
     g_ui.toggleShown = scene == kSceneGameSetup && fileWaiting && g_ui.screen != Screen::Count;
     if (!g_ui.toggleShown) {
         g_ui.toggleFocus = false;
@@ -4340,7 +4628,7 @@ void Draw() {
         settings_overlay::PlayGameSound(settings_overlay::kGameSoundDecide);
         Show(Screen::Settings);
     }
-    // The file select: while the top bar (Couch / LAN, the gear, Update) has the cursor, or Settings is open
+    // The file select: while the top bar (Couch / Online, the gear, Update) has the cursor, or Settings is open
     // from it over the see-through window, the game's brackets would still sit on the last file.
     HideGameCursor((((!mapButton && g_menuFocus.load() && g_ui.menuSettingsShown) ||
                      (!gameButton && g_pauseFocus.load() && g_ui.pauseSettingsShown)) &&
@@ -4457,6 +4745,9 @@ void Draw() {
             }
         }
     }
+    if (g_online.keyIn > 0 && --g_online.keyIn == 0) {
+        g_ui.events |= g_online.key;
+    }
     HandleEvents(lobby);
     if (g_ui.countHintFrames > 0) {
         --g_ui.countHintFrames;
@@ -4495,6 +4786,10 @@ void Draw() {
     case Screen::Settings:
         DrawSettings(c);  // with its own dimming
         break;
+    case Screen::Online:
+        Veil(c);
+        DrawOnline(c);
+        break;
     case Screen::None:
         break;
     }
@@ -4504,6 +4799,7 @@ void FilterGameInput(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
     if (NetplaySession::Active()) {
         return;
     }
+    OnlineGame::FilterInput(chan, sample);
     if (chan == 0) {
         // A tap on the game's own screens plays back as presses of the first remote. Those steer the
         // game's cursor straight to the tapped button, so the Settings rows below leave them alone.
@@ -4638,8 +4934,8 @@ void FilterGameInput(uint32_t chan, WiiRemoteInput::KpadSample& sample) {
             g_ui.heldFromMenu |= kPlus;
         }
 
-        // Up from any of the three files (also in Create Room's file pick) moves onto the LAN /
-        // Couch toggle above them; the game never sees that press, so its cursor stays put. Where
+        // Up from any of the three files (also in Create Room's file pick) moves onto the Couch /
+        // Online toggle above them; the game never sees that press, so its cursor stays put. Where
         // the layout stacks the files, only from the top one: up from the others is the game's.
         const uint32_t screenUp = upright ? kUp : kRight;
         const int fileCursor = GameMenus::FileSelectRawCursor();
