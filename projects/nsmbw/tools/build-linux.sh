@@ -104,9 +104,15 @@ grep -E "Recursively translated|skipped|warning" "$logs/translate.log" || true
 logged manifest "${translator[@]}" emit-base-manifest --project "$project" --out build/base \
     --functions-dir generated/functions --translation-output-metadata generated/base_translation_output.json --region E
 logged data-init "${translator[@]}" generate-data-init --project "$project"
+# Newer: the hooks of the disc's own game (under #ifndef NSMBW_NEWER_CODE) are not compiled in, so not to be read as hooks.
+native_src=runtime/src
+if [[ -n "$newer" ]]; then
+    native_src=generated/native-src-newer
+    python3 projects/nsmbw/tools/newer_native_sources.py runtime/src "$native_src"
+fi
 logged shards "${translator[@]}" emit-build-shards --project "$project" \
     --base-metadata generated/base_translation_output.json --base-functions-dir generated/functions \
-    --native-source-dir runtime/src --out generated/build_shards
+    --native-source-dir "$native_src" --out generated/build_shards
 
 step "Configuring $build"
 configure=(-S runtime -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release

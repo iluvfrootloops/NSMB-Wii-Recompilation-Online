@@ -773,7 +773,9 @@ void InstallNow() {
 } // namespace
 
 void Start() {
-#if defined(NSMBW_DESKTOP_UPDATER)
+    // The online fork does not update itself: the check asks the original project's releases, and its update would
+    // put the original's programs (without online play) in place of these.
+#if 0 && defined(NSMBW_DESKTOP_UPDATER)
     CleanUp();
     const char* off = std::getenv("NSMBW_NO_UPDATE_CHECK");
     const char* url = std::getenv("NSMBW_UPDATE_URL");

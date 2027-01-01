@@ -62,7 +62,7 @@ How it plays
 - Every death is an ordinary one: back to the start or the midway point (there are no bubbles).
 - Up to 8 players in a room, all in the level together and all on screen. A 5th to 8th player who
   joins while you are in a level shows up from the next area or level.
-- The server and every player need this same version (protocol 21).
+- The server and every player need this same version (protocol 22).
 - The flagpole is there for everyone: when one player finishes, the pole and its flag stay up for
   the others until they finish too.
 - If a player's connection drops or their game crashes, the others play on; they disappear after a
