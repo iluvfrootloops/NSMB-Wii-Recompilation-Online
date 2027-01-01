@@ -3325,6 +3325,31 @@ bool IsObjBlock(uint32_t actor) {
     const uint32_t vt = InRam(actor) ? Memory::Read32(actor + 0x60) : 0;
     return InRam(vt) && Memory::Read32(vt + 0x20) == kObjBlockExecute;
 }
+// The block actors that keep themselves in the course's list of used ones: daEnObjBlock_c (? and brick blocks put as
+// sprites), and three more that do all of it the same way with their fields elsewhere: daEnBlockHatenaPlayer_c (the
+// block whose item goes by the number of players: 1-1's, 1-3's...), daEnBlockAngle_c (the tilting one) and
+// daEnBlockWater_c. Only the first was known here: one of the others, used in another game before we came into the
+// course (or come back into it), was a ? block again here for good.
+struct BlockKind {
+    uint32_t execute;          // its execute (the vtable's +0x20): which class
+    uint32_t home, kind;       // mVec3 where it was made, as the list has it; what it is (2: a brick, 3: used)
+    uint32_t wait, hitWait;    // StateID_Wait, StateID_HitWait
+    uint32_t calls;            // its three callbacks (foot, head, wall), as its collider at +1396 has them too
+    uint32_t wallUsed;         // the wall one of a used block (its own end of a bounce: 0x809C3A20, 0x809C1230, 0x809C75A0)
+};
+constexpr BlockKind kBlockKinds[] = {
+    {kObjBlockExecute, kObjBlockHome, kObjBlockKind, kObjBlockWait, kObjBlockHitWait, 1744, 0},
+    {0x809C3310u, 1772, 1788, 0x80B127A8u, 0x80B127E8u, 1748, 0},            // daEnBlockHatenaPlayer_c
+    {0x809C0C50u, 1772, 1796, 0x80B12658u, 0x80B126D8u, 1748, 0x80021100u},  // daEnBlockAngle_c
+    {0x809C7030u, 1772, 1796, 0x80B12968u, 0x80B129A8u, 1748, 0x80021100u},  // daEnBlockWater_c
+};
+const BlockKind* BlockKindOf(uint32_t actor) {
+    const uint32_t vt = InRam(actor) ? Memory::Read32(actor + 0x60) : 0;
+    if (!InRam(vt)) return nullptr;
+    const uint32_t execute = Memory::Read32(vt + 0x20);
+    for (const BlockKind& k : kBlockKinds) if (k.execute == execute) return &k;
+    return nullptr;
+}
 uint64_t BlockKey(uint8_t area, float x, float y) {
     return (static_cast<uint64_t>(area) << 32) | (static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int>(x))) << 16) |
            static_cast<uint16_t>(static_cast<int>(-y));
@@ -3334,13 +3359,15 @@ uint8_t UsedAnswer(uint32_t how) { return how == 1 ? 3 : how == 2 ? 4 : how == 3
 
 // As the end of its bounce leaves a used one (0x80A770E0): the used tile, solid for all, nothing more to hit.
 void LookUsed(uint32_t actor) {
-    if (Memory::Read32(actor + kObjBlockKind) == kObjBlockUsed) return;
-    Memory::Write32(actor + kObjBlockKind, kObjBlockUsed);
+    const BlockKind* k = BlockKindOf(actor);
+    if (k == nullptr || Memory::Read32(actor + k->kind) == kObjBlockUsed) return;
+    Memory::Write32(actor + k->kind, kObjBlockUsed);
     Memory::Write16(actor + 1696, 50);
-    for (const uint32_t at : {1744u, 1396u}) {
-        Memory::Write32(actor + at, 0x80021140u);
-        Memory::Write32(actor + at + 4, 0x80021150u);
-        Memory::Write32(actor + at + 8, 0x80021160u);
+    const bool obj = k->execute == kObjBlockExecute;
+    for (const uint32_t at : {k->calls, 1396u}) {
+        Memory::Write32(actor + at, obj ? 0x80021140u : 0u);
+        Memory::Write32(actor + at + 4, obj ? 0x80021150u : 0u);
+        Memory::Write32(actor + at + 8, obj ? 0x80021160u : k->wallUsed);
     }
     const uint32_t bits = Memory::Read32(actor + 1540);
     Memory::Write32(actor + 1540, bits & ((bits & 512u) != 0 ? ~512u : ~128u));
@@ -3365,17 +3392,18 @@ void SeeToUsedBlocks() {
     if (g.pendingUsed.empty() || g.courseFrames < 5 || g.coop || g.offline) return;
     std::vector<uint32_t> blocks;
     for (const auto& [flag, actor] : g.flagToActor) {
-        if (IsObjBlock(actor) && Memory::Read32(actor + kActSpawnFlag) == flag) blocks.push_back(actor);
+        if (BlockKindOf(actor) != nullptr && Memory::Read32(actor + kActSpawnFlag) == flag) blocks.push_back(actor);
     }
     std::vector<Game::PendingUsed> later;
     const std::vector<Game::PendingUsed> now = std::move(g.pendingUsed);
     g.pendingUsed.clear();
     for (const Game::PendingUsed& p : now) {
         for (const uint32_t actor : blocks) {
-            if (BlockKey(g.area, RdF(actor + kObjBlockHome), RdF(actor + kObjBlockHome + 4)) != p.key) continue;
-            const uint32_t kind = Memory::Read32(actor + kObjBlockKind);
+            const BlockKind& bk = *BlockKindOf(actor);
+            if (BlockKey(g.area, RdF(actor + bk.home), RdF(actor + bk.home + 4)) != p.key) continue;
+            const uint32_t kind = Memory::Read32(actor + bk.kind);
             if (kind == kObjBlockUsed) break;
-            if (kind == kObjBlockHidden) {   // shown as its own hit does it (what comes out is the other game's)
+            if (kind == kObjBlockHidden && IsObjBlock(actor)) {   // shown as its own hit does it (what comes out is the other game's)
                 Memory::Write16(actor + 1636, 0);
                 Memory::Write16(actor + 1634, 1);
                 Memory::Write8(actor + 1676, 0);
@@ -3388,13 +3416,16 @@ void SeeToUsedBlocks() {
                 call.Run(kFnObjBlockHiddenHit);
                 g.revealing = false;
                 g.execActor = was;
-            } else if (static_cast<int32_t>(g.seq - p.due) < 0 || EnemyState(actor) != kObjBlockWait) {
+            } else if (static_cast<int32_t>(g.seq - p.due) < 0 || (EnemyState(actor) != bk.wait && EnemyState(actor) != bk.hitWait)) {
                 if (static_cast<int32_t>(g.seq - p.due) < 600) later.push_back(p);   // (bouncing: when it is over)
                 break;
+            } else if (EnemyState(actor) == bk.hitWait) {
+                // (In that state already, by its runner's word, and never made to look it: the blocks not known here.)
+                LookUsed(actor);
             } else {
                 GuestCall change;
                 change.c->gpr[3] = actor + kActStateMgr;
-                change.c->gpr[4] = kObjBlockHitWait;
+                change.c->gpr[4] = bk.hitWait;
                 g.applyingRemote = true;
                 change.Run(Memory::Read32(Memory::Read32(actor + kActStateMgr) + 24));
                 g.applyingRemote = false;
@@ -3402,8 +3433,8 @@ void SeeToUsedBlocks() {
                 LookUsed(actor);
             }
             if (g.usedLogs++ < 60) {
-                OLOG("online: block at %.0f,%.0f (profile %u) used in another game: here too%s\n", RdF(actor + kObjBlockHome),
-                     RdF(actor + kObjBlockHome + 4), Profile(actor), kind == kObjBlockHidden ? " (it was hidden)" : "");
+                OLOG("online: block at %.0f,%.0f (profile %u) used in another game: here too%s\n", RdF(actor + bk.home),
+                     RdF(actor + bk.home + 4), Profile(actor), kind == kObjBlockHidden && IsObjBlock(actor) ? " (it was hidden)" : "");
             }
             break;
         }
@@ -3456,13 +3487,17 @@ void SeeToBlocks() {
     if (g.courseFrames % 30 != 7 || g.usedBlocks.empty()) return;
     std::vector<uint32_t> broken;
     for (const auto& [flag, actor] : g.flagToActor) {
-        if (!IsObjBlock(actor) || Memory::Read32(actor + kActSpawnFlag) != flag) continue;
-        const uint64_t key = BlockKey(g.area, RdF(actor + kObjBlockHome), RdF(actor + kObjBlockHome + 4));
+        const BlockKind* bk = BlockKindOf(actor);
+        if (bk == nullptr || Memory::Read32(actor + kActSpawnFlag) != flag) continue;
+        const uint64_t key = BlockKey(g.area, RdF(actor + bk->home), RdF(actor + bk->home + 4));
         auto used = g.usedBlocks.find(key);
         auto at = g.usedAt.find(key);
         if (used == g.usedBlocks.end() || at == g.usedAt.end() || g.seq - at->second < 150) continue;
-        const uint32_t kind = Memory::Read32(actor + kObjBlockKind);
-        if (kind == kObjBlockUsed || (kind != kObjBlockHidden && EnemyState(actor) != kObjBlockWait)) continue;
+        const uint32_t kind = Memory::Read32(actor + bk->kind);
+        const bool hidden = kind == kObjBlockHidden && IsObjBlock(actor);
+        // (One left in HitWait looking new: seen to as well. So the blocks not known here were, after a state followed.)
+        const uint32_t state = EnemyState(actor);
+        if (kind == kObjBlockUsed || (!hidden && state != bk->wait && !(used->second == 1 && state == bk->hitWait))) continue;
         if (used->second == 1) {
             bool waits = false;
             for (const Game::PendingUsed& p : g.pendingUsed) waits = waits || p.key == key;
@@ -3472,7 +3507,10 @@ void SeeToBlocks() {
         }
     }
     for (const uint32_t actor : broken) {   // (as its own break ends it, 0x80A76A10)
-        if (g.blockLogs++ < 100) OLOG("online: brick at %.0f,%.0f broken in another game: gone here too\n", RdF(actor + kObjBlockHome), RdF(actor + kObjBlockHome + 4));
+        if (g.blockLogs++ < 100) {
+            const BlockKind& bk = *BlockKindOf(actor);
+            OLOG("online: brick at %.0f,%.0f broken in another game: gone here too\n", RdF(actor + bk.home), RdF(actor + bk.home + 4));
+        }
         g.applyingRemote = true;
         GuestCall off;
         off.c->gpr[3] = actor + 1332;
@@ -3504,8 +3542,9 @@ extern "C" void Online_SetObjBlockCheck(CpuContext* ctx) {
         OnlineClient::SendEvent(e);
         if (area == g.area) {   // ours to run from now: its bounce and what comes out of it are this game's (OwnEnemy)
             for (const auto& [flag, actor] : g.flagToActor) {
-                if (IsObjBlock(actor) && Memory::Read32(actor + kActSpawnFlag) == flag &&
-                    BlockKey(g.area, RdF(actor + kObjBlockHome), RdF(actor + kObjBlockHome + 4)) == key) {
+                const BlockKind* bk = BlockKindOf(actor);
+                if (bk != nullptr && Memory::Read32(actor + kActSpawnFlag) == flag &&
+                    BlockKey(g.area, RdF(actor + bk->home), RdF(actor + bk->home + 4)) == key) {
                     if (g_blockHitByUs.size() > 256) g_blockHitByUs.clear();
                     g_blockHitByUs[actor] = g.seq;
                 }
@@ -5969,7 +6008,7 @@ void SyncEntities(const OnlineClient::View& view) {
                     change.Run(Memory::Read32(Memory::Read32(actor + kActStateMgr) + 24));
                     g.applyingRemote = false;
                     g.remoteDrivenAt[Memory::Read32(actor)] = g.seq;
-                    if (block && IsObjBlock(actor) && r.state.state == kObjBlockHitWait) LookUsed(actor);
+                    if (const BlockKind* bk = block ? BlockKindOf(actor) : nullptr; bk != nullptr && r.state.state == bk->hitWait) LookUsed(actor);
                     if (g.stateLogs++ < 300) {
                         OLOG("online: enemy %012llX (profile %u) %s -> %s, as in player %d's game\n",
                              static_cast<unsigned long long>(r.state.key), Profile(actor), StateName(now).c_str(),
