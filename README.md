@@ -7,6 +7,8 @@
 
 ## Online multiplayer (this fork)
 
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/45c3926d-ecf6-401e-b191-d4d17411cb0e" />
+
 Up to 8 players in a room over the internet or a local network, in New Super Mario Bros. Wii and in
 Newer Super Mario Bros. Wii. For Windows; a Linux build exists but is untested on real hardware.
 
