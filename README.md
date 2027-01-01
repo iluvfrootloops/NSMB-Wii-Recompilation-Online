@@ -8,7 +8,7 @@
 ## Online multiplayer (this fork)
 
 Up to 8 players in a room over the internet or a local network, in New Super Mario Bros. Wii and in
-Newer Super Mario Bros. Wii. Windows PC build only.
+Newer Super Mario Bros. Wii. For Windows; a Linux build exists but is untested on real hardware.
 
 - **Everyone plays their own game** with their own camera; nobody waits for anyone. Other players
   appear where they really are, with their name over their head.
@@ -25,6 +25,14 @@ How it works, building and testing: [online/README.md](online/README.md). The co
 
 **State:** played mostly by two players; larger rooms and high ping are less tested. The online code
 was written primarily with Claude.
+
+### Using this code
+
+The online multiplayer code is free to use under the project's licence (GNU GPL v3). **If you use it,
+or any part of it, in your own project, fork or release, credit**
+**[iluvfrootloops](https://github.com/iluvfrootloops) as its author** and link back to this repository,
+somewhere your users will see it (your README, release notes or credits screen). Keep the existing
+credits to WitherBlitz and WiiCompiled as well.
 
 As with the original project, **no game files are included**: you need your own copy of the game.
 
