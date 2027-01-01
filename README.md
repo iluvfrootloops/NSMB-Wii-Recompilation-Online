@@ -24,7 +24,7 @@ How it works, building and testing: [online/README.md](online/README.md). The co
 [runtime/src/online](runtime/src/online) and [online/server](online/server).
 
 **State:** played mostly by two players; larger rooms and high ping are less tested. The online code
-was written with Claude.
+was written primarily with Claude.
 
 As with the original project, **no game files are included**: you need your own copy of the game.
 
